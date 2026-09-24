@@ -18,10 +18,10 @@ const MAX_BACKSTOP_TRANSCRIPTS = 2;
 
 const PROVIDER_MODEL_IDS: Record<AiProvider, string> = {
   anthropic: process.env.AI_SEARCH_MODEL_ANTHROPIC || "claude-haiku-4-5",
-  deepseek: process.env.AI_SEARCH_MODEL_DEEPSEEK || "deepseek-v4-flash",
-  google: process.env.AI_SEARCH_MODEL_GOOGLE || "gemini-3.5-flash",
-  openai: process.env.AI_SEARCH_MODEL_OPENAI || "gpt-5.5",
-  xai: process.env.AI_SEARCH_MODEL_XAI || "grok-4.20",
+  deepseek: process.env.AI_SEARCH_MODEL_DEEPSEEK || "deepseek-flash",
+  google: process.env.AI_SEARCH_MODEL_GOOGLE || "gemini-3.8-flash",
+  openai: process.env.AI_SEARCH_MODEL_OPENAI || "gpt-6-luna",
+  xai: process.env.AI_SEARCH_MODEL_XAI || "grok-4.7",
 };
 
 function getModel(provider: AiProvider) {
