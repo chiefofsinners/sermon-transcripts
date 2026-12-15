@@ -60,6 +60,7 @@ create index if not exists idx_sermons_keywords
 -- ============================================================
 
 drop function if exists search_chunks(vector, int, text, text, date, date, text);
+drop function if exists search_chunks(vector, int, text, text, date, date, text, text[]);
 
 create or replace function search_chunks(
   query_embedding     vector(1536),
@@ -68,7 +69,10 @@ create or replace function search_chunks(
   filter_series       text default null,
   filter_date_from    date default null,
   filter_date_to      date default null,
-  filter_bible_text   text default null
+  filter_bible_text   text default null,
+  -- Only these sermons. The app compares Bible verses itself ("John 19:20" is
+  -- within John 19:16-30) and passes the sermons that match here.
+  filter_sermon_ids   text[] default null
 )
 returns table (
   sermon_id   text,
@@ -120,6 +124,7 @@ begin
       and (filter_date_from is null or s.preach_date >= filter_date_from)
       and (filter_date_to is null or s.preach_date <= filter_date_to)
       and (filter_bible_text is null or s.bible_text ilike '%' || filter_bible_text || '%')
+      and (filter_sermon_ids is null or s.sermon_id = any(filter_sermon_ids))
     order by c.embedding <=> query_embedding
     limit match_count;
 end;

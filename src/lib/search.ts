@@ -3,6 +3,7 @@
 import type { Document as FlexDocument, Index as FlexIndex } from "flexsearch";
 import type { SermonMeta } from "./types";
 import { parseQuery } from "./parseQuery";
+import { parseBibleText, parseReferenceQuery, passageMatch } from "./bible";
 
 interface SearchBundle {
   metadata: SermonMeta[];
@@ -82,7 +83,29 @@ export function getAllSermons(): SermonMeta[] {
   return allMetadata;
 }
 
+/**
+ * If the query is a Bible reference ("John 19:16-30"), put the sermons whose
+ * passage overlaps it at the top, closest fit first and newest first among
+ * equals, with the ordinary word matches after them.
+ */
+function passageFirst(query: string, wordMatches: SermonMeta[]): SermonMeta[] {
+  const passage = parseReferenceQuery(query);
+  if (!passage) return wordMatches;
+
+  const onPassage = allMetadata
+    .map((sermon) => ({ sermon, fit: passageMatch(parseBibleText(sermon.bibleText), passage) }))
+    .filter((r) => r.fit > 0)
+    .sort((a, b) => b.fit - a.fit || (b.sermon.preachDate ?? "").localeCompare(a.sermon.preachDate ?? ""))
+    .map((r) => r.sermon);
+  const listed = new Set(onPassage.map((s) => s.id));
+  return [...onPassage, ...wordMatches.filter((s) => !listed.has(s.id))];
+}
+
 export function search(query: string): SermonMeta[] {
+  return passageFirst(query, matchText(query));
+}
+
+function matchText(query: string): SermonMeta[] {
   if (!docIndex || !transcriptIndex) return [];
 
   const resultIds = new Set<string>();
@@ -107,13 +130,17 @@ export function search(query: string): SermonMeta[] {
 
 /** OR search: returns sermons matching any word or quoted phrase in the query. */
 export function searchAny(query: string): SermonMeta[] {
+  return passageFirst(query, matchAny(query));
+}
+
+function matchAny(query: string): SermonMeta[] {
   if (!docIndex || !transcriptIndex) return [];
 
   const { phrases, terms } = parseQuery(query);
   // Combine individual terms and whole phrases as separate search units
   const searchUnits = [...terms, ...phrases].filter((u) => u.length >= 2);
   if (searchUnits.length === 0) return [];
-  if (searchUnits.length === 1) return search(searchUnits[0]);
+  if (searchUnits.length === 1) return matchText(searchUnits[0]);
 
   const limit = allMetadata.length;
   const resultIds = new Set<string>();
@@ -138,11 +165,15 @@ export function searchAny(query: string): SermonMeta[] {
 
 /** AND search: returns only sermons matching every word in the query. */
 export function searchAll(query: string): SermonMeta[] {
+  return passageFirst(query, matchAll(query));
+}
+
+function matchAll(query: string): SermonMeta[] {
   if (!docIndex || !transcriptIndex) return [];
 
   const words = query.toLowerCase().split(/\s+/).filter((w) => w.length >= 2);
   if (words.length === 0) return [];
-  if (words.length === 1) return search(query);
+  if (words.length === 1) return matchText(query);
 
   const limit = allMetadata.length;
 

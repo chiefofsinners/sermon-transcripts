@@ -3,7 +3,9 @@ import type { SermonMeta } from "./types";
 export interface ParsedReference {
   book: string;
   chapter: number;
+  /** Null: the whole chapter. */
   verseStart: number | null;
+  /** Null with a verseStart: to the end of the chapter. */
   verseEnd: number | null;
 }
 
@@ -90,67 +92,6 @@ const TYPO_MAP: Record<string, string> = {
 const REF_PATTERN =
   /^(\d?\s?[A-Za-z]+(?: [A-Za-z]+)*?)\s+(\d+)(?:[-\u2013](\d+)|(?::(\d+)(?:[-\u2013](\d+)(?::(\d+))?)?))?$/;
 
-function parseSingleReference(raw: string): ParsedReference[] {
-  let text = raw.trim();
-  if (!text) return [];
-
-  // Fix known typos
-  for (const [typo, fix] of Object.entries(TYPO_MAP)) {
-    if (text.startsWith(typo)) {
-      text = fix + text.slice(typo.length);
-    }
-  }
-
-  // Normalise en-dash to hyphen
-  text = text.replace(/\u2013/g, "-");
-
-  const m = REF_PATTERN.exec(text);
-  if (!m) return [];
-
-  const book = m[1].trim();
-  const chapter = parseInt(m[2], 10);
-  const endChapterStr = m[3];  // chapter range, e.g. "Ezra 1-3" → "3"
-  const verseStartStr = m[4];
-  const endNumStr = m[5];
-  const endVerseStr = m[6];
-
-  // Chapter range like "Ezra 1-3"
-  if (endChapterStr) {
-    const endChapter = parseInt(endChapterStr, 10);
-    const refs: ParsedReference[] = [];
-    for (let ch = chapter; ch <= endChapter; ch++) {
-      refs.push({ book, chapter: ch, verseStart: null, verseEnd: null });
-    }
-    return refs;
-  }
-
-  // No verse info — chapter-only reference
-  if (!verseStartStr) {
-    return [{ book, chapter, verseStart: null, verseEnd: null }];
-  }
-
-  const verseStart = parseInt(verseStartStr, 10);
-
-  // No range — single verse
-  if (!endNumStr) {
-    return [{ book, chapter, verseStart, verseEnd: verseStart }];
-  }
-
-  // Cross-chapter range like "Judges 6:33-7:25" (endNumStr=7, endVerseStr=25)
-  if (endVerseStr) {
-    const endChapter = parseInt(endNumStr, 10);
-    const endVerse = parseInt(endVerseStr, 10);
-    return [
-      { book, chapter, verseStart, verseEnd: null },
-      { book, chapter: endChapter, verseStart: 1, verseEnd: endVerse },
-    ];
-  }
-
-  // Same-chapter verse range like "Romans 10:1-17"
-  const verseEnd = parseInt(endNumStr, 10);
-  return [{ book, chapter, verseStart, verseEnd }];
-}
-
 const KNOWN_BOOKS = new Set(BIBLE_BOOKS.map((b) => b.name));
 
 const CHAPTER_COUNTS: Record<string, number> = {
@@ -226,11 +167,171 @@ export function validateBibleText(input: string): { valid: boolean; errors: stri
   return { valid: errors.length === 0, errors };
 }
 
+/** Short forms that aren't simply the start of the book's name. */
+const ABBREVIATIONS: Record<string, string> = {
+  gn: "Genesis", ex: "Exodus", lv: "Leviticus", nm: "Numbers", nb: "Numbers", dt: "Deuteronomy",
+  jsh: "Joshua", jdg: "Judges", jdgs: "Judges", judg: "Judges", rt: "Ruth",
+  "1 sm": "1 Samuel", "2 sm": "2 Samuel", "1 kgs": "1 Kings", "2 kgs": "2 Kings",
+  jb: "Job", ps: "Psalm", pss: "Psalm", psalms: "Psalm", prv: "Proverbs", qoheleth: "Ecclesiastes",
+  "song of songs": "Song of Solomon", "songs of solomon": "Song of Solomon", canticles: "Song of Solomon", ss: "Song of Solomon",
+  is: "Isaiah", jr: "Jeremiah", ezk: "Ezekiel", dn: "Daniel", jl: "Joel", ob: "Obadiah", mic: "Micah",
+  hb: "Habakkuk", hg: "Haggai", zec: "Zechariah", ml: "Malachi",
+  mt: "Matthew", matthews: "Matthew", mk: "Mark", mrk: "Mark", lk: "Luke", jn: "John", jhn: "John",
+  ac: "Acts", rm: "Romans", "1 corinthinas": "1 Corinthians", phil: "Philippians", php: "Philippians",
+  phlm: "Philemon", phm: "Philemon", "1 thes": "1 Thessalonians", "2 thes": "2 Thessalonians",
+  "1 tm": "1 Timothy", "2 tm": "2 Timothy", jas: "James", jms: "James",
+  "1 pt": "1 Peter", "2 pt": "2 Peter", "1 jn": "1 John", "2 jn": "2 John", "3 jn": "3 John",
+  "1 jhn": "1 John", "2 jhn": "2 John", "3 jhn": "3 John",
+  rv: "Revelation", revelations: "Revelation",
+};
+
+const ORDINALS: Record<string, string> = {
+  i: "1", ii: "2", iii: "3", first: "1", second: "2", third: "3", "1st": "1", "2nd": "2", "3rd": "3",
+};
+
+/**
+ * The book a name stands for: "John", "jn", "1cor", "II Samuel", "First Peter",
+ * or any start of a name that fits only one book ("eph", "rev").
+ * `localNames` maps our names to the page language's ("John" -> "约翰福音").
+ */
+function findBook(name: string, localNames?: Record<string, string>): string | null {
+  const text = name
+    .toLowerCase()
+    .replace(/\./g, " ")
+    .replace(/^([123])(?=[a-z])/, "$1 ")
+    .replace(/^(i{1,3}|first|second|third|1st|2nd|3rd)\s+/, (_, n: string) => `${ORDINALS[n]} `)
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return null;
+
+  const exact = BIBLE_BOOKS.find((b) => b.name.toLowerCase() === text);
+  if (exact) return exact.name;
+  if (Object.hasOwn(ABBREVIATIONS, text)) return ABBREVIATIONS[text];
+
+  if (localNames) {
+    const local = BIBLE_BOOKS.find((b) => localNames[b.name]?.toLowerCase() === text);
+    if (local) return local.name;
+  }
+
+  if (text.replace(/^\d /, "").length < 3) return null;
+  const starts = BIBLE_BOOKS.filter((b) => b.name.toLowerCase().startsWith(text));
+  return starts.length === 1 ? starts[0].name : null;
+}
+
+// Book, chapter, optional verse, optional end: "-30" or "-20:5"
+const REFERENCE = /^(.*?[^\d\s:-])\s*(\d+)(?:\s*:\s*(\d+)[a-c]?|\s+(\d+)[a-c]?)?(?:\s*-\s*(\d+)(?:\s*:\s*(\d+))?[a-c]?)?$/;
+
+/**
+ * Parse one reference into a piece per chapter, or [] if it isn't one.
+ * A piece with no verseStart is the whole chapter; with a verseStart and no
+ * verseEnd it runs to the end of the chapter.
+ */
+function parseReference(raw: string, localNames?: Record<string, string>): ParsedReference[] {
+  const text = raw
+    .normalize("NFKC") // full-width digits and colons
+    .toLowerCase()
+    .replace(/[\u2010-\u2015\u2212]/g, "-")
+    .replace(/第(?=\s*\d)/g, "")
+    .replace(/(\d)\s*[章篇]\s*(?=\d)/g, "$1:")
+    .replace(/(\d)\s*[章篇节節]$/, "$1")
+    .replace(/\b(?:chapters?|ch)\b\.?\s*(?=\d)/g, " ")
+    .replace(/(\d)[\s,]*\b(?:verses?|vs|vv|v)\.?\s*(?=\d)/g, "$1:")
+    .replace(/(\d)[\s,]*(?:verses?|vs|vv|v)\.?\s*(?=\d)/g, "$1:")
+    .replace(/(\d)\s+(?:to|through|until)\s+(?=\d)/g, "$1-")
+    .replace(/(\d)\.(?=\d)/g, "$1:")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const m = REFERENCE.exec(text);
+  if (!m) return [];
+  const book = findBook(m[1], localNames);
+  if (!book) return [];
+
+  const num = (s: string | undefined) => (s === undefined ? null : parseInt(s, 10));
+  const lastChapter = CHAPTER_COUNTS[book];
+  let chapter = num(m[2])!;
+  let verse = num(m[3] ?? m[4]);
+  let endChapter: number | null;
+  let endVerse: number | null;
+
+  if (m[6] !== undefined) {
+    // "6:33-7:25", "18-19:16"
+    endChapter = num(m[5]);
+    endVerse = num(m[6]);
+  } else if (verse !== null) {
+    // "19:16", "19:16-30"
+    endChapter = chapter;
+    endVerse = num(m[5]) ?? verse;
+  } else {
+    // "19", "1-3"
+    endChapter = num(m[5]) ?? chapter;
+    endVerse = null;
+    if (lastChapter === 1 && endChapter > 1) {
+      // Books of one chapter are cited by verse: "Jude 24-25"
+      [verse, endVerse] = [chapter, endChapter];
+      chapter = endChapter = 1;
+    }
+  }
+
+  if (chapter < 1 || endChapter! > lastChapter || endChapter! < chapter) return [];
+  // A range that runs backwards ("2:16-9") is a slip: keep the verse it starts at
+  if (endChapter === chapter && verse !== null && endVerse !== null && endVerse < verse) endVerse = verse;
+
+  const pieces: ParsedReference[] = [];
+  for (let ch = chapter; ch <= endChapter!; ch++) {
+    const first = ch === chapter ? verse : null;
+    const last = ch === endChapter ? endVerse : null;
+    pieces.push({ book, chapter: ch, verseStart: first ?? (last === null ? null : 1), verseEnd: last });
+  }
+  return pieces;
+}
+
 export function parseBibleText(bibleText: string | null): ParsedReference[] {
   if (!bibleText) return [];
-  return bibleText
-    .split(";")
-    .flatMap((part) => parseSingleReference(part));
+  return bibleText.split(";").flatMap((part) => {
+    // A book on its own ("Philemon") is all of it
+    const book = findBook(part);
+    if (book) return parseReference(`${book} 1${CHAPTER_COUNTS[book] > 1 ? `-${CHAPTER_COUNTS[book]}` : ""}`);
+    return parseReference(part);
+  });
+}
+
+/** A passage someone searched for, in one book. */
+export interface PassageRange {
+  book: string;
+  pieces: ParsedReference[];
+}
+
+/**
+ * Read a whole search query as a Bible reference: "John 19:16-30", "jn 19.16",
+ * "1 cor 13", "John 19 v16 to 30". Null if it is anything else, including a
+ * book name alone ("Mark", "Job"), which is as likely to be an ordinary word.
+ */
+export function parseReferenceQuery(query: string, localNames?: Record<string, string>): PassageRange | null {
+  const pieces = parseReference(query, localNames);
+  return pieces.length > 0 ? { book: pieces[0].book, pieces } : null;
+}
+
+/** Stands in for the last verse of a chapter; the longest, Psalm 119, has 176. */
+const END_OF_CHAPTER = 176;
+
+/**
+ * How well a sermon's passage fits the one searched for: 1 for the very same
+ * verses, less the more either goes beyond the other, 0 for no verse in common.
+ */
+export function passageMatch(refs: ParsedReference[], passage: PassageRange): number {
+  const span = (r: ParsedReference) => [r.verseStart ?? 1, r.verseEnd ?? END_OF_CHAPTER] as const;
+  const size = (pieces: ParsedReference[]) => pieces.reduce((n, r) => n + span(r)[1] - span(r)[0] + 1, 0);
+
+  const sameBook = refs.filter((r) => r.book === passage.book);
+  let shared = 0;
+  for (const a of sameBook) {
+    for (const b of passage.pieces) {
+      if (a.chapter !== b.chapter) continue;
+      shared += Math.max(0, Math.min(span(a)[1], span(b)[1]) - Math.max(span(a)[0], span(b)[0]) + 1);
+    }
+  }
+  return shared === 0 ? 0 : shared / (size(sameBook) + size(passage.pieces) - shared);
 }
 
 export function buildBibleIndex(sermons: SermonMeta[]): BibleIndex {
@@ -282,8 +383,8 @@ export function matchesPassageFilter(
     // Chapter-only reference — matches any verse in that chapter
     if (ref.verseStart === null) return true;
 
-    const end = ref.verseEnd ?? ref.verseStart;
-    return verse >= ref.verseStart && verse <= end;
+    // No verseEnd: the passage runs on into the next chapter
+    return verse >= ref.verseStart && verse <= (ref.verseEnd ?? Infinity);
   });
 }
 

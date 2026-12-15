@@ -8,6 +8,7 @@ import { z } from "zod";
 import { supabase } from "@/lib/supabase";
 import { embed } from "@/lib/embeddings";
 import { AI_SYSTEM_PROMPT, RETRIEVAL_SYSTEM_PROMPT } from "@/lib/siteConfig";
+import { parseBibleText, parseReferenceQuery, passageMatch } from "@/lib/bible";
 
 // --- Provider config ---
 
@@ -75,9 +76,66 @@ interface SearchChunkRow {
   similarity: number;
 }
 
+/** An error's message on one line; a gateway's HTML error page is reduced to its title. */
+function shortError(message: string): string {
+  const title = /<title>([^<]*)<\/title>/i.exec(message)?.[1];
+  return (title ?? message).replace(/\s+/g, " ").trim().slice(0, 300);
+}
+
+/**
+ * Vector search with metadata filters (the search_chunks RPC).
+ *
+ * The RPC compares filter_bible_text as text, so "John 19:20" would miss a
+ * sermon on John 19:16-30. When the passage is a reference we can read, the
+ * verses are compared here and the search restricted to the sermons that match.
+ */
+async function searchChunks(
+  queryEmbedding: number[],
+  filters: Record<FilterKey, string | null>,
+  maxResults: number
+): Promise<{ data: SearchChunkRow[]; error?: undefined } | { data?: undefined; error: string }> {
+  const params: Record<string, unknown> = {
+    query_embedding: JSON.stringify(queryEmbedding),
+    match_count: maxResults,
+    ...filters,
+  };
+
+  const passage = filters.filter_bible_text ? parseReferenceQuery(filters.filter_bible_text) : null;
+  if (passage) {
+    const inBook = await supabase
+      .from("sermons")
+      .select("sermon_id, bible_text")
+      .ilike("bible_text", `%${passage.book}%`);
+    if (inBook.error) return { error: inBook.error.message };
+    const sermonIds = ((inBook.data ?? []) as { sermon_id: string; bible_text: string | null }[])
+      .filter((r) => passageMatch(parseBibleText(r.bible_text), passage) > 0)
+      .map((r) => r.sermon_id);
+    if (sermonIds.length === 0) return { data: [] };
+    params.filter_bible_text = null;
+    params.filter_sermon_ids = sermonIds;
+  }
+
+  const res = await supabase.rpc("search_chunks", params);
+  if (res.error) return { error: res.error.message };
+  return { data: (res.data ?? []) as SearchChunkRow[] };
+}
+
 // --- Agent tools ---
 
-function createAgentTools(sources: Map<string, Source>) {
+/**
+ * `onFailure` hears about every lookup that broke (as opposed to finding
+ * nothing), so the caller can tell an outage from an empty result.
+ */
+function createAgentTools(sources: Map<string, Source>, onFailure: () => void) {
+  const fail = (toolName: string, message: string) => {
+    const error = shortError(message);
+    console.error(`[ai-search] ${toolName} error: ${error}`);
+    onFailure();
+    return { error };
+  };
+  // PostgREST's "no rows" for .single(): the agent asked for an id that doesn't exist
+  const isNotFound = (error: { code?: string } | null) => !error || error.code === "PGRST116";
+
   return {
     searchSermons: tool({
       description:
@@ -86,13 +144,18 @@ function createAgentTools(sources: Map<string, Source>) {
         query: z.string().describe("The search query — what to look for in sermons"),
         preacher: z.string().optional().describe("Filter to a specific preacher name"),
         series: z.string().optional().describe("Filter by series ID or series name (e.g. 'Isaiah' will match 'Isaiah Series'). Many sermons belong to no series, so only pass this when the user named a series."),
-        bibleText: z.string().optional().describe("Filter to sermons on a specific Bible passage"),
+        bibleText: z.string().optional().describe("Filter to sermons on a specific Bible passage, e.g. 'John 19:16-30', 'Psalm 23' or 'Jude'. Matches every sermon whose passage overlaps it."),
         dateFrom: z.string().optional().describe("Filter to sermons preached on or after this date (YYYY-MM-DD)"),
         dateTo: z.string().optional().describe("Filter to sermons preached on or before this date (YYYY-MM-DD)"),
         maxResults: z.number().optional().default(50).describe("Maximum number of chunks to return (default 50)"),
       }),
       execute: async ({ query, preacher, series, bibleText, dateFrom, dateTo, maxResults }) => {
-        const queryEmbedding = (await embed([query], "query"))[0];
+        let queryEmbedding: number[];
+        try {
+          queryEmbedding = (await embed([query], "query"))[0];
+        } catch (err) {
+          return fail("searchSermons", err instanceof Error ? err.message : String(err));
+        }
 
         const filters: Record<FilterKey, string | null> = {
           filter_preacher: preacher ?? null,
@@ -121,18 +184,10 @@ function createAgentTools(sources: Map<string, Source>) {
         let data: SearchChunkRow[] | null = null;
 
         for (;;) {
-          const res = await supabase.rpc("search_chunks", {
-            query_embedding: JSON.stringify(queryEmbedding),
-            match_count: maxResults ?? 20,
-            ...active,
-          });
+          const res = await searchChunks(queryEmbedding, active, maxResults ?? 20);
+          if (res.error !== undefined) return fail("searchSermons", res.error);
 
-          if (res.error) {
-            console.error("[ai-search] searchSermons RPC error:", res.error);
-            return { error: res.error.message };
-          }
-
-          data = (res.data ?? []) as SearchChunkRow[];
+          data = res.data;
           if (data.length > 0) break;
 
           const next = RELAXATION_ORDER.find((k) => active[k] !== null);
@@ -196,7 +251,7 @@ function createAgentTools(sources: Map<string, Source>) {
           .single();
 
         if (error || !data) {
-          return { error: error?.message ?? "Sermon not found" };
+          return isNotFound(error) ? { error: "Sermon not found" } : fail("getSermonTranscript", error!.message);
         }
 
         // Track source
@@ -240,7 +295,7 @@ function createAgentTools(sources: Map<string, Source>) {
           .single();
 
         if (sermonError || !sermon) {
-          return { error: sermonError?.message ?? "Sermon not found" };
+          return isNotFound(sermonError) ? { error: "Sermon not found" } : fail("getSermonChunks", sermonError!.message);
         }
 
         let query = supabase
@@ -255,9 +310,7 @@ function createAgentTools(sources: Map<string, Source>) {
 
         const { data, error } = await query;
 
-        if (error) {
-          return { error: error.message };
-        }
+        if (error) return fail("getSermonChunks", error.message);
 
         if (!sources.has(sermon.sermon_id)) {
           sources.set(sermon.sermon_id, {
@@ -300,10 +353,7 @@ function createAgentTools(sources: Map<string, Source>) {
           match_limit: limit ?? 50,
         });
 
-        if (error) {
-          console.error("[ai-search] listSermons RPC error:", error);
-          return { error: error.message };
-        }
+        if (error) return fail("listSermons", error.message);
 
         // listSermons is metadata-only — don't track as sources.
         // Sources are only added when actual content (chunks/transcripts) is retrieved.
@@ -445,7 +495,8 @@ export async function POST(request: Request) {
 
   // Accumulate sources from all tool calls
   const sources = new Map<string, Source>();
-  const tools = createAgentTools(sources);
+  let failedLookups = 0;
+  const tools = createAgentTools(sources, () => { failedLookups++; });
 
   // Stream status updates during retrieval, then answer text
   const encoder = new TextEncoder();
@@ -482,11 +533,19 @@ export async function POST(request: Request) {
             if (toolCalls.length > 0) {
               for (let i = 0; i < toolCalls.length; i++) {
                 const tc = toolCalls[i];
-                const tr = toolResults[i];
+                const tr = toolResults.find((r) => r.toolCallId === tc.toolCallId);
                 const input = tc.input as Record<string, unknown>;
-                const rows = toolResultRows(tr?.output);
-                const resultCount = rows ? rows.length : tr?.output ? 1 : 0;
-                const droppedFilters = (tr?.output as { droppedFilters?: string[] } | undefined)?.droppedFilters;
+                const error = (tr?.output as { error?: string } | undefined)?.error;
+                if (!tr || error) {
+                  console.log(
+                    `[ai-search] step tool=${tc.toolName} | ${summarizeToolInput(tc.toolName, input)} | failed`
+                  );
+                  sendStatus("Having trouble reaching the sermon library...");
+                  continue;
+                }
+                const rows = toolResultRows(tr.output);
+                const resultCount = rows ? rows.length : tr.output ? 1 : 0;
+                const droppedFilters = (tr.output as { droppedFilters?: string[] } | undefined)?.droppedFilters;
                 console.log(
                   `[ai-search] step tool=${tc.toolName} | ${summarizeToolInput(tc.toolName, input)} | results=${resultCount}${droppedFilters ? ` | dropped=${droppedFilters.join(",")}` : ""}`
                 );
@@ -499,7 +558,7 @@ export async function POST(request: Request) {
         });
 
         console.log(
-          `[ai-search] retrieval complete | steps=${retrievalResult.steps.length} | sources=${sources.size} | tool calls: ${
+          `[ai-search] retrieval complete | steps=${retrievalResult.steps.length} | sources=${sources.size}${failedLookups > 0 ? ` | failed=${failedLookups}` : ""} | tool calls: ${
             retrievalResult.steps
               .flatMap((s) => s.toolCalls)
               .map((tc) => tc.toolName)
@@ -590,7 +649,15 @@ export async function POST(request: Request) {
         }
 
         if (contextChunks.length === 0 && sources.size === 0) {
-          controller.enqueue(encoder.encode(`§ERROR:No relevant sermon content found\n`));
+          // Nothing found because the lookups broke is not "nothing found"
+          if (failedLookups > 0) console.error(`[ai-search] gave up: ${failedLookups} lookups failed`);
+          controller.enqueue(
+            encoder.encode(
+              failedLookups > 0
+                ? "§ERROR:The sermon library can't be reached at the moment. Please try again in a few minutes.\n"
+                : "§ERROR:No relevant sermon content found\n"
+            )
+          );
           controllerClosed = true;
           controller.close();
           return;

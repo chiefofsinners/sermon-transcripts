@@ -108,7 +108,7 @@ Apply the schema, which creates the tables, the HNSW index, and the `search_chun
 psql "$SUPABASE_DATABASE_URL" --single-transaction -v ON_ERROR_STOP=1 -f supabase/schema.sql
 ```
 
-It is idempotent, so re-run it whenever `supabase/schema.sql` changes.
+It is idempotent, so re-run it whenever `supabase/schema.sql` changes. (If you applied it before 15 Dec 2026, apply it again: `search_chunks` gained `filter_sermon_ids`, which AI searches about a Bible passage now need.)
 
 > Use Supabase's **session pooler** host in `SUPABASE_DATABASE_URL`, not `db.<ref>.supabase.co`. The direct host is IPv6-only and unreachable from most networks. The pooler also expects `postgres.<ref>` as the username.
 
